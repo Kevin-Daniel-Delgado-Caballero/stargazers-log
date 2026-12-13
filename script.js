@@ -1,35 +1,57 @@
-const repositoryList = document.querySelector("#repository-list");
-const statusMessage = document.querySelector("#status");
-const loginButton = document.querySelector("#login-button");
-const userMenu = document.querySelector("#user-menu");
+const githubApi = "https://api.github.com";
+const usernamePattern = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+const accountForm = document.querySelector("#account-form");
+const usernameInput = document.querySelector("#github-username");
+const loadButton = document.querySelector("#load-button");
+const profileLink = document.querySelector("#profile-link");
 const userAvatar = document.querySelector("#user-avatar");
 const userLogin = document.querySelector("#user-login");
-const logoutButton = document.querySelector("#logout-button");
+const repositoryList = document.querySelector("#repository-list");
+const statusMessage = document.querySelector("#status");
 const searchWrap = document.querySelector("#search-wrap");
 const searchInput = document.querySelector("#repository-search");
 const repositoryCount = document.querySelector("#repository-count");
 
 let repositories = [];
 
-async function fetchJson(url, options = {}) {
-  const response = await fetch(url, {
-    cache: "no-store",
-    headers: { Accept: "application/json" },
-    ...options
-  });
-
-  if (!response.ok) {
-    const error = new Error(response.status === 401
-      ? "Tu sesión de GitHub ha caducado. Vuelve a iniciar sesión."
-      : `No se pudo completar la solicitud (${response.status}).`);
-    error.status = response.status;
-    throw error;
+async function fetchGitHubJson(url, accept) {
+  let response;
+  try {
+    response = await fetch(url, {
+      cache: "no-store",
+      headers: {
+        Accept: accept,
+        "X-GitHub-Api-Version": "2026-03-10"
+      }
+    });
+  } catch (error) {
+    throw new Error("No se pudo conectar con la API pública de GitHub. Comprueba tu conexión e inténtalo de nuevo.");
   }
 
-  return response.json();
+  if (!response.ok) {
+    if (response.status === 404) {
+      throw new Error("No se encontró ese usuario de GitHub.");
+    }
+
+    if (response.status === 403 || response.status === 429) {
+      throw new Error("GitHub limitó las consultas públicas. Espera un poco y vuelve a intentarlo.");
+    }
+
+    throw new Error(`GitHub no pudo completar la consulta (${response.status}).`);
+  }
+
+  return response;
 }
 
-function showEmptyState(message, actionLabel, actionHref) {
+async function readJson(response) {
+  try {
+    return await response.json();
+  } catch (error) {
+    throw new Error("La API de GitHub devolvió una respuesta que no se pudo leer.");
+  }
+}
+
+function showEmptyState(message) {
   const container = document.createElement("li");
   container.className = "empty-state";
 
@@ -41,15 +63,6 @@ function showEmptyState(message, actionLabel, actionHref) {
   const text = document.createElement("p");
   text.textContent = message;
   container.append(icon, text);
-
-  if (actionLabel && actionHref) {
-    const action = document.createElement("a");
-    action.className = "button button-github";
-    action.href = actionHref;
-    action.textContent = actionLabel;
-    container.append(action);
-  }
-
   repositoryList.replaceChildren(container);
 }
 
@@ -113,7 +126,9 @@ function createRepositoryCard(repository) {
   stars.textContent = `★ ${repository.stars.toLocaleString("es")}`;
 
   const starredAt = document.createElement("time");
-  starredAt.dateTime = repository.starredAt;
+  if (repository.starredAt) {
+    starredAt.dateTime = repository.starredAt;
+  }
   starredAt.textContent = `Guardado ${formatDate(repository.starredAt)}`;
   meta.append(stars, starredAt);
 
@@ -140,83 +155,145 @@ function renderRepositories() {
     statusMessage.textContent = query
       ? "No hay repositorios que coincidan con tu búsqueda."
       : "";
-    showEmptyState(query ? "Prueba con otro nombre, lenguaje o descripción." : "Aún no tienes repositorios con estrella.");
+    showEmptyState(query ? "Prueba con otro nombre, lenguaje o descripción." : "Este usuario aún no tiene estrellas públicas.");
     return;
   }
 
   statusMessage.textContent = "";
 }
 
-function validateRepositories(data) {
-  if (!Array.isArray(data.repositories)) {
-    throw new Error("GitHub devolvió una lista de repositorios no válida.");
+function nextPage(linkHeader) {
+  if (!linkHeader) {
+    return null;
   }
 
-  return data.repositories.map((repository) => {
-    const url = new URL(repository.url);
-    if (url.protocol !== "https:" || url.hostname !== "github.com") {
-      throw new Error("GitHub devolvió un enlace de repositorio no válido.");
+  for (const part of linkHeader.split(",")) {
+    const match = part.match(/<([^>]+)>;\s*rel="?([^";]+)"?/);
+    if (match && match[2] === "next") {
+      const url = new URL(match[1]);
+      if (url.origin !== githubApi) {
+        throw new Error("GitHub devolvió un enlace de paginación no válido.");
+      }
+      return url.href;
+    }
+  }
+
+  return null;
+}
+
+function normalizeRepository(item) {
+  const repository = item.repo || item;
+  const url = new URL(repository.html_url);
+
+  if (url.protocol !== "https:" ||
+      url.hostname !== "github.com" ||
+      typeof repository.name !== "string" ||
+      typeof repository.owner?.login !== "string" ||
+      typeof repository.stargazers_count !== "number") {
+    throw new Error("GitHub devolvió un repositorio no válido.");
+  }
+
+  return {
+    name: repository.name,
+    owner: repository.owner.login,
+    url: url.href,
+    description: repository.description,
+    language: repository.language,
+    stars: repository.stargazers_count,
+    starredAt: item.starred_at || null
+  };
+}
+
+async function loadStarredRepositories(username) {
+  const repositoriesUrl = new URL(`${githubApi}/users/${encodeURIComponent(username)}/starred`);
+  repositoriesUrl.searchParams.set("per_page", "100");
+  repositoriesUrl.searchParams.set("sort", "created");
+  repositoriesUrl.searchParams.set("direction", "desc");
+
+  const loadedRepositories = [];
+  let url = repositoriesUrl.href;
+  const visitedPages = new Set();
+
+  while (url) {
+    if (visitedPages.has(url)) {
+      throw new Error("GitHub devolvió un ciclo en la paginación.");
+    }
+    visitedPages.add(url);
+
+    const response = await fetchGitHubJson(url, "application/vnd.github.star+json");
+    const page = await readJson(response);
+    if (!Array.isArray(page)) {
+      throw new Error("GitHub devolvió una lista de repositorios no válida.");
     }
 
-    return {
-      name: repository.name,
-      owner: repository.owner,
-      url: url.href,
-      description: repository.description,
-      language: repository.language,
-      stars: repository.stars,
-      starredAt: repository.starredAt
-    };
-  });
+    loadedRepositories.push(...page.map(normalizeRepository));
+    url = nextPage(response.headers.get("Link"));
+  }
+
+  return loadedRepositories;
 }
 
-async function loadRepositories() {
-  const data = await fetchJson("/api/starred");
-  repositories = validateRepositories(data);
-  searchWrap.hidden = false;
-  repositoryCount.hidden = false;
-  renderRepositories();
+function rememberUsername(username) {
+  const url = new URL(window.location.href);
+  url.searchParams.set("user", username);
+  window.history.replaceState(null, "", url);
 }
 
-async function initialize() {
+async function loadUser(username) {
+  const normalizedUsername = username.trim();
+  if (!usernamePattern.test(normalizedUsername)) {
+    statusMessage.textContent = "Escribe un nombre de usuario de GitHub válido.";
+    usernameInput.focus();
+    return;
+  }
+
+  loadButton.disabled = true;
+  profileLink.hidden = true;
+  searchWrap.hidden = true;
+  repositoryCount.hidden = true;
+  repositoryList.replaceChildren();
+  statusMessage.textContent = `Buscando las estrellas públicas de @${normalizedUsername}...`;
+
   try {
-    const session = await fetchJson("/api/session");
-    if (!session.authenticated) {
-      statusMessage.textContent = "";
-      showEmptyState(
-        new URLSearchParams(window.location.search).has("auth")
-          ? "No se pudo completar el inicio de sesión. Puedes intentarlo de nuevo."
-          : "Inicia sesión con GitHub para descubrir todos tus repositorios guardados.",
-        "Continuar con GitHub",
-        "/auth/github"
-      );
-      return;
-    }
-
-    loginButton.hidden = true;
-    userMenu.hidden = false;
-    userAvatar.src = session.user.avatarUrl;
-    userLogin.textContent = `@${session.user.login}`;
-    statusMessage.textContent = "Cargando tus repositorios...";
-    await loadRepositories();
-  } catch (error) {
-    const sessionExpired = error.status === 401;
-    if (sessionExpired) {
-      userMenu.hidden = true;
-      loginButton.hidden = false;
-    }
-
-    statusMessage.textContent = error.message || "No se pudo conectar con el servidor.";
-    showEmptyState(
-      sessionExpired
-        ? "Tu sesión ya no es válida. Inicia sesión de nuevo para cargar tus repositorios."
-        : "Comprueba tu conexión e inténtalo de nuevo más tarde.",
-      sessionExpired ? "Volver a iniciar sesión" : null,
-      sessionExpired ? "/auth/github" : null
+    const profileResponse = await fetchGitHubJson(
+      `${githubApi}/users/${encodeURIComponent(normalizedUsername)}`,
+      "application/vnd.github+json"
     );
-    console.error("No se pudo cargar la colección de GitHub:", error);
+    const profile = await readJson(profileResponse);
+    if (typeof profile.login !== "string" || typeof profile.avatar_url !== "string") {
+      throw new Error("GitHub devolvió un perfil no válido.");
+    }
+
+    const avatarUrl = new URL(profile.avatar_url);
+    if (avatarUrl.protocol !== "https:") {
+      throw new Error("GitHub devolvió una imagen de perfil no válida.");
+    }
+
+    repositories = await loadStarredRepositories(profile.login);
+    usernameInput.value = profile.login;
+    userAvatar.src = avatarUrl.href;
+    userLogin.textContent = `@${profile.login}`;
+    profileLink.href = `https://github.com/${encodeURIComponent(profile.login)}`;
+    profileLink.hidden = false;
+    searchWrap.hidden = false;
+    repositoryCount.hidden = false;
+    rememberUsername(profile.login);
+    renderRepositories();
+  } catch (error) {
+    repositories = [];
+    repositoryCount.hidden = true;
+    statusMessage.textContent = error.message || "No se pudieron cargar las estrellas públicas.";
+    showEmptyState("Comprueba el usuario y vuelve a intentarlo.");
+    console.error("No se pudieron cargar las estrellas públicas de GitHub:", error);
+  } finally {
+    loadButton.disabled = false;
   }
 }
+
+accountForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  loadUser(usernameInput.value);
+});
 
 searchInput.addEventListener("input", renderRepositories);
 
@@ -232,16 +309,10 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-logoutButton.addEventListener("click", async () => {
-  logoutButton.disabled = true;
-
-  try {
-    await fetchJson("/auth/logout", { method: "POST" });
-    window.location.assign("/");
-  } catch (error) {
-    logoutButton.disabled = false;
-    statusMessage.textContent = error.message || "No se pudo cerrar la sesión.";
-  }
-});
-
-initialize();
+const initialUsername = new URLSearchParams(window.location.search).get("user");
+if (initialUsername) {
+  usernameInput.value = initialUsername;
+  loadUser(initialUsername);
+} else {
+  showEmptyState("Escribe un usuario de GitHub para explorar sus repositorios públicos con estrella.");
+}
